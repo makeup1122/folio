@@ -63,6 +63,8 @@ mod view;
 mod x11clip;
 #[cfg(windows)]
 mod winclip;
+#[cfg(windows)]
+mod wintitlebar;
 
 /// 系统剪贴板（Linux=X11，Windows=CF_HDROP）。
 #[cfg(target_os = "linux")]

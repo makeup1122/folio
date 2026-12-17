@@ -279,6 +279,9 @@ pub struct FolioApp {
     pub(crate) density: String,
     pub(crate) fonts: Vec<String>,
     style_applied: String,
+    /// Windows 标题栏是否已按当前主题着色。
+    #[cfg(windows)]
+    titlebar_applied: bool,
     pub(crate) prefs: crate::prefs::Prefs,
     pub(crate) show_hidden: bool,
     pub(crate) clip: Option<Clipboard>,
@@ -446,6 +449,8 @@ impl FolioApp {
             density: session.density,
             fonts,
             style_applied: String::new(),
+            #[cfg(windows)]
+            titlebar_applied: false,
             prefs: session.prefs.clone().sanitized(),
             show_hidden: session.show_hidden,
             clip: None,
@@ -705,6 +710,15 @@ impl FolioApp {
         if self.style_applied != style_key {
             apply_style(ctx, &self.palette(), &self.metrics(), self.font_family(), &self.prefs);
             self.style_applied = style_key;
+            #[cfg(windows)]
+            {
+                self.titlebar_applied = crate::wintitlebar::apply(&self.palette());
+            }
+        }
+        // 启动时窗口可能还没显示，找不到就下一帧再试。
+        #[cfg(windows)]
+        if !self.titlebar_applied {
+            self.titlebar_applied = crate::wintitlebar::apply(&self.palette());
         }
         self.poll();
         self.center_window(ctx);
