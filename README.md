@@ -54,6 +54,19 @@
 - 局域网发现（Linux：mDNS + 子网扫描；Windows 上子网扫描暂不可用）
 - 安全弹出可移动卷；工作区保存与恢复多组标签
 
+## 下载
+
+可以在 [Releases](https://github.com/makeup1122/folio/releases) 下载已经编译好的版本，不需要自己安装 Rust：
+
+| 平台 | 文件 | 内容 |
+| --- | --- | --- |
+| Linux x86_64 | `folio-linux-x86_64.tar.gz` | `folio`、`folio.desktop`、`folio.png` |
+| Windows x86_64 | `folio-windows-x86_64.zip` | `folio.exe`、`folio.png` |
+
+每个 Release 还附带 `SHA256SUMS.txt`，可用于校验下载文件。
+
+Linux 包在 Ubuntu 22.04 上构建，需要 glibc 2.35 或更新的系统（例如 Ubuntu 22.04+、Debian 12+）。解压后运行 `./folio`；要出现在应用菜单里，可把 `folio` 放到 `~/.local/bin/`，把 `folio.desktop` 放到 `~/.local/share/applications/`，把 `folio.png` 放到 `~/.local/share/icons/`。
+
 ## 构建与安装
 
 需要较新的 Rust 工具链（建议 1.95+，本仓库在 1.100 上验证过）。
@@ -89,6 +102,19 @@ cargo build --release
 生成的可执行文件在 `target/release/folio.exe`（若设置了 `CARGO_TARGET_DIR` 则在对应目录）。
 
 `tar.gz` 压缩/解压依赖系统里的 `tar`（Windows 10+ 通常自带）；`7z` / `rar` 需要已安装对应工具。
+
+### 发布新版本（维护者）
+
+推送 `v` 开头的标签后，GitHub Actions（`.github/workflows/release.yml`）会分别在 Linux 和 Windows 上构建，并创建或更新同名 Release、上传上面的文件：
+
+```bash
+git tag v0.1.2
+git push origin v0.1.2
+```
+
+程序显示的版本号是 `0.1.<提交数>`，与标签没有自动关联。建议先用 `cargo run --release -- --version` 看一下当前显示的版本，再按它打标签，例如显示 `0.1.2` 时打 `v0.1.2`。标签名带 `-`（如 `v0.2.0-beta.1`）时会标记为预发布。
+
+也可以在 Actions 页面手动运行 Release 工作流：默认只生成构建产物，不创建 Release；勾选 publish 并填写已存在的标签，才会发布到该标签的 Release。
 
 ## 配置
 

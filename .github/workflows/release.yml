@@ -1,0 +1,198 @@
+name: Release
+
+on:
+  # 推送 v* 标签：构建 Linux / Windows 包，并创建或更新同名 GitHub Release。
+  push:
+    tags:
+      - "v*"
+  # 手动试跑：默认只构建并上传工作流产物（Artifacts），不创建 Release。
+  # 勾选 publish 并填写已存在的 tag 后，才会把该标签对应的构建发布到 Release。
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "创建或更新 GitHub Release（不勾选则只生成可下载的构建产物）"
+        type: boolean
+        default: false
+      tag:
+        description: "发布用的已有标签，例如 v0.1.2；勾选 publish 时必填"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}-${{ inputs.tag || '' }}
+  cancel-in-progress: false
+
+env:
+  # 项目使用了较新的 Rust 特性，固定工具链版本，避免 runner 默认版本变化。
+  RUST_TOOLCHAIN: "1.100.1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # 决定本次构建检出哪个提交，以及是否发布 Release。
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      ref: ${{ steps.plan.outputs.ref }}
+      publish: ${{ steps.plan.outputs.publish }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+    steps:
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          publish=false
+          release_tag=""
+          ref="$REF"
+          if [ "$EVENT" = "push" ]; then
+            publish=true
+            release_tag="$REF_NAME"
+          elif [ "$EVENT" = "workflow_dispatch" ] && [ "$INPUT_PUBLISH" = "true" ]; then
+            tag="$(printf '%s' "$INPUT_TAG" | tr -d '[:space:]')"
+            if ! printf '%s' "$tag" | grep -Eq '^v[0-9A-Za-z][0-9A-Za-z._-]*$'; then
+              echo "::error::勾选 publish 时必须填写已存在的 v* 标签，例如 v0.1.2"
+              exit 1
+            fi
+            if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+              echo "::error::标签 $tag 在仓库中不存在，请先推送该标签"
+              exit 1
+            fi
+            publish=true
+            release_tag="$tag"
+            ref="refs/tags/$tag"
+          fi
+          {
+            echo "ref=$ref"
+            echo "publish=$publish"
+            echo "release_tag=$release_tag"
+          } >> "$GITHUB_OUTPUT"
+          echo "checkout ref: $ref; publish: $publish; release tag: ${release_tag:-（无）}"
+
+  build-linux:
+    needs: prepare
+    # Ubuntu 22.04 的 glibc 为 2.35，构建出的二进制可在更多发行版上运行。
+    # 注意：ubuntu-22.04 已于 2026-09-17 开始弃用，计划 2027-04-17 停止支持；
+    # 届时需改用 ubuntu-24.04 容器内的旧发行版，或改用其他旧 glibc 构建方式。
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+          # 完整历史，build.rs 才能用提交数生成正确的版本号。
+          fetch-depth: 0
+
+      - name: 安装 Rust 工具链
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+          echo "glibc: $(ldd --version | head -n1)"
+
+      - name: 构建
+        run: cargo build --release --locked
+
+      - name: 检查版本输出
+        run: |
+          target/release/folio --version
+          objdump -T target/release/folio | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n1
+
+      - name: 打包
+        run: |
+          pkg=folio-linux-x86_64
+          rm -rf "dist/$pkg"
+          mkdir -p "dist/$pkg"
+          install -m755 target/release/folio "dist/$pkg/folio"
+          install -m644 folio.desktop "dist/$pkg/folio.desktop"
+          install -m644 assets/folio.png "dist/$pkg/folio.png"
+          cp README.md "dist/$pkg/README.md"
+          tar -C dist -czf "dist/$pkg.tar.gz" "$pkg"
+          tar -tzvf "dist/$pkg.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: folio-linux-x86_64
+          path: dist/folio-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+          fetch-depth: 0
+
+      - name: 安装 Rust 工具链（MSVC）
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --target x86_64-pc-windows-msvc
+          rustup default "$env:RUST_TOOLCHAIN-x86_64-pc-windows-msvc"
+          rustc --version
+          rustc -vV
+
+      - name: 构建
+        shell: pwsh
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: 打包
+        shell: pwsh
+        run: |
+          $pkg = "folio-windows-x86_64"
+          $dir = Join-Path "dist" $pkg
+          if (Test-Path dist) { Remove-Item -Recurse -Force dist }
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/folio.exe" $dir
+          Copy-Item "assets/folio.png" $dir
+          Copy-Item "README.md" $dir
+          # 用系统 tar 生成 zip，条目路径用 /，避免 Compress-Archive 写入反斜杠
+          tar.exe -a -c -f "dist/$pkg.zip" -C dist $pkg
+          if ($LASTEXITCODE -ne 0) { throw "tar 打包失败：$LASTEXITCODE" }
+          Get-Item "dist/$pkg.zip" | Format-List Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: folio-windows-x86_64
+          path: dist/folio-windows-x86_64.zip
+          if-no-files-found: error
+
+  release:
+    needs: [prepare, build-linux, build-windows]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 创建或更新 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          ls -l dist
+          test -f dist/folio-linux-x86_64.tar.gz
+          test -f dist/folio-windows-x86_64.zip
+          (cd dist && sha256sum folio-linux-x86_64.tar.gz folio-windows-x86_64.zip > SHA256SUMS.txt)
+          pre=""
+          case "$TAG" in *-*) pre="--prerelease" ;; esac
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，更新附件"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --title "Folio $TAG" --generate-notes $pre
+          fi
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+            dist/folio-linux-x86_64.tar.gz dist/folio-windows-x86_64.zip dist/SHA256SUMS.txt
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY"
