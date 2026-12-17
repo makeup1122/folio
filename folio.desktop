@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Folio
+Comment=Dual-pane file manager
+Exec=folio
+Icon=folio
+Terminal=false
+Categories=Utility;FileManager;
