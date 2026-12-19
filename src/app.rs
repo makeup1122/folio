@@ -89,8 +89,22 @@ pub(crate) enum Ev {
     /// 打开设置并切到某个分区（右上角菜单、表头右键用）。
     OpenSettings(crate::settings::Section),
     OpenSearch,
+    /// 某一栏地址栏上的搜索按钮：在这一栏当前目录里搜索。
+    OpenSearchIn(usize),
     StartSearch(String),
+    /// 停止正在进行的搜索，已找到的结果保留。
+    StopSearch,
+    /// 点结果列表的列头排序。
+    SearchSort(crate::search::SortCol),
+    /// 在结果列表里选中一条。
+    SearchSelect(PathBuf),
+    /// 双击结果或按回车：文件夹进入，文件用系统打开。
+    OpenSearchHit(PathBuf),
+    /// 定位结果：跳到它所在的文件夹并选中它。
+    LocateSearchHit(PathBuf),
     SetSearchQuery(String),
+    /// 搜索窗口已经把焦点放进输入框。
+    SearchFocusTaken,
     CloseSearch,
     Reveal(PathBuf),
     /// 列表里直接打的字，画完界面后再决定是筛选还是给刚打开的输入框。
@@ -232,7 +246,7 @@ enum Msg {
     },
     Found {
         gen: u64,
-        result: Result<Vec<PathBuf>, String>,
+        update: SearchUpdate,
     },
     Previewed {
         gen: u64,
@@ -244,6 +258,14 @@ enum Msg {
         result: Result<Vec<crate::netfind::Service>, String>,
         note: Option<String>,
     },
+}
+
+/// 后台搜索线程送回界面的消息。
+#[derive(Debug)]
+pub(crate) enum SearchUpdate {
+    Batch(Vec<crate::search::Hit>),
+    Done(crate::search::SearchEnd),
+    Failed(String),
 }
 
 pub struct FolioApp {
@@ -324,8 +346,20 @@ pub struct FolioApp {
     pub(crate) settings_jump: u64,
     pub(crate) show_search: bool,
     pub(crate) search_query: String,
-    pub(crate) search_hits: Vec<PathBuf>,
+    pub(crate) search_hits: Vec<crate::search::Hit>,
     pub(crate) search_error: Option<String>,
+    /// 在哪一栏里搜索、搜索范围（打开搜索时那一栏的当前目录，之后锁定）。
+    pub(crate) search_pane: usize,
+    pub(crate) search_root: PathBuf,
+    /// 打开搜索后要把焦点放进输入框。
+    pub(crate) search_focus: bool,
+    pub(crate) search_running: bool,
+    pub(crate) search_truncated: bool,
+    pub(crate) search_stopped: bool,
+    /// 按颜色标签列出的结果（不是按名字搜索）。
+    pub(crate) search_tagged: bool,
+    pub(crate) search_sort: (crate::search::SortCol, bool),
+    pub(crate) search_selected: Option<PathBuf>,
     search_gen: u64,
     search_cancel: Arc<AtomicBool>,
     closed_tabs: Vec<crate::tabs::ClosedTab>,
@@ -488,6 +522,15 @@ impl FolioApp {
             search_query: String::new(),
             search_hits: Vec::new(),
             search_error: None,
+            search_pane: 0,
+            search_root: PathBuf::new(),
+            search_focus: false,
+            search_running: false,
+            search_truncated: false,
+            search_stopped: false,
+            search_tagged: false,
+            search_sort: (crate::search::SortCol::Name, true),
+            search_selected: None,
             search_gen: 0,
             search_cancel: Arc::new(AtomicBool::new(false)),
             closed_tabs: Vec::new(),
@@ -945,20 +988,36 @@ impl FolioApp {
                     }
                 }
             }
-            Msg::Found { gen, result } => match result {
-                Ok(hits) => {
-                    if let Some(hits) = crate::jobs::take_search(gen, self.search_gen, hits) {
-                        self.search_hits = hits;
-                        self.search_error = None;
+            Msg::Found { gen, update } => {
+                if crate::jobs::is_current(gen, self.search_gen) {
+                    match update {
+                        SearchUpdate::Batch(hits) => {
+                            self.search_hits.extend(hits);
+                            self.resort_search();
+                        }
+                        SearchUpdate::Done(end) => {
+                            self.search_running = false;
+                            self.search_truncated = end.truncated;
+                            self.search_stopped = end.cancelled;
+                            self.resort_search();
+                            let n = self.search_hits.len();
+                            let text = if end.cancelled {
+                                format!("搜索已停止，找到 {n} 项")
+                            } else if end.truncated {
+                                format!("找到 {n} 项（已到上限，结果可能不全）")
+                            } else {
+                                format!("找到 {n} 项")
+                            };
+                            self.set_status(text, false);
+                        }
+                        SearchUpdate::Failed(err) => {
+                            self.search_running = false;
+                            self.search_hits.clear();
+                            self.search_error = Some(err);
+                        }
                     }
                 }
-                Err(err) => {
-                    if crate::jobs::is_current(gen, self.search_gen) {
-                        self.search_hits.clear();
-                        self.search_error = Some(err);
-                    }
-                }
-            },
+            }
         }
     }
 
@@ -1626,14 +1685,31 @@ impl FolioApp {
                     crate::settings::open_at(self.show_settings, self.settings_section, section);
                 self.settings_jump += 1;
             }
-            Ev::OpenSearch => {
-                self.show_search = true;
-                self.search_error = None;
+            Ev::OpenSearch => self.open_search(self.active),
+            Ev::OpenSearchIn(pane) => self.open_search(pane),
+            Ev::StopSearch => {
+                self.search_cancel.store(true, Ordering::Relaxed);
             }
+            Ev::SearchSort(col) => {
+                let (current, asc) = self.search_sort;
+                self.search_sort = if current == col {
+                    (col, !asc)
+                } else {
+                    // 时间默认先看最近的，大小默认先看最大的。
+                    let asc = !matches!(col, crate::search::SortCol::Modified | crate::search::SortCol::Size);
+                    (col, asc)
+                };
+                self.resort_search();
+            }
+            Ev::SearchSelect(path) => self.search_selected = Some(path),
+            Ev::OpenSearchHit(path) => self.open_search_hit(path),
+            Ev::LocateSearchHit(path) => self.locate_search_hit(path),
             Ev::StartSearch(pattern) => self.start_search(pattern),
             Ev::SetSearchQuery(text) => self.search_query = text,
+            Ev::SearchFocusTaken => self.search_focus = false,
             Ev::CloseSearch => {
                 self.search_cancel.store(true, Ordering::Relaxed);
+                self.search_running = false;
                 self.show_search = false;
             }
             Ev::Reveal(path) => self.reveal(path),
@@ -1807,7 +1883,22 @@ impl FolioApp {
                 self.set_status("已清除颜色", false);
             }
             Ev::ShowTagged(color) => {
-                self.search_hits = crate::tags::files_with(&self.tags, &color);
+                self.search_cancel.store(true, Ordering::Relaxed);
+                self.search_gen = self.search_gen.wrapping_add(1);
+                self.search_running = false;
+                self.search_truncated = false;
+                self.search_stopped = false;
+                self.search_tagged = true;
+                self.search_selected = None;
+                if !self.show_search {
+                    self.search_pane = self.active;
+                    self.search_root = self.current_path(self.active);
+                }
+                self.search_hits = crate::tags::files_with(&self.tags, &color)
+                    .into_iter()
+                    .map(crate::search::Hit::from_path)
+                    .collect();
+                self.resort_search();
                 self.search_error = None;
                 self.show_search = true;
                 self.search_query = format!("颜色:{color}");
@@ -2177,30 +2268,96 @@ impl FolioApp {
         self.start_list(pane, index, true);
     }
 
+    fn open_search(&mut self, pane: usize) {
+        self.active = pane;
+        self.search_pane = pane;
+        self.search_root = self.current_path(pane);
+        self.show_search = true;
+        self.search_focus = true;
+        self.search_error = None;
+    }
+
+    fn resort_search(&mut self) {
+        let (col, asc) = self.search_sort;
+        crate::search::sort_hits(&mut self.search_hits, col, asc);
+    }
+
     fn start_search(&mut self, pattern: String) {
         let pattern = pattern.trim().to_string();
-        if pattern.is_empty() {
-            self.search_error = Some("请输入要找的名字".to_string());
-            return;
-        }
         self.search_cancel.store(true, Ordering::Relaxed);
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.search_cancel = Arc::clone(&cancel);
         self.search_gen = self.search_gen.wrapping_add(1);
-        let gen = self.search_gen;
-        let root = self.current_path(self.active);
-        let show_hidden = self.show_hidden;
         self.search_query = pattern.clone();
         self.search_hits.clear();
         self.search_error = None;
+        self.search_selected = None;
+        self.search_truncated = false;
+        self.search_stopped = false;
+        self.search_tagged = false;
+        self.search_running = false;
+        if pattern.is_empty() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.search_cancel = Arc::clone(&cancel);
+        let gen = self.search_gen;
+        if self.search_root.as_os_str().is_empty() {
+            self.search_root = self.current_path(self.search_pane);
+        }
+        let root = self.search_root.clone();
+        let show_hidden = self.show_hidden;
+        self.search_running = true;
         self.set_status(format!("正在搜索 {pattern}…"), false);
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         thread::spawn(move || {
-            let result = crate::search::search(&root, &pattern, &cancel, show_hidden);
-            let _ = tx.send(Msg::Found { gen, result });
+            let batch_tx = tx.clone();
+            let batch_ctx = ctx.clone();
+            let result = crate::search::search_stream(
+                &root,
+                &pattern,
+                &cancel,
+                show_hidden,
+                cfg!(windows),
+                move |batch| {
+                    let _ = batch_tx.send(Msg::Found { gen, update: SearchUpdate::Batch(batch) });
+                    batch_ctx.request_repaint();
+                },
+            );
+            let update = match result {
+                Ok(end) => SearchUpdate::Done(end),
+                Err(err) => SearchUpdate::Failed(err),
+            };
+            let _ = tx.send(Msg::Found { gen, update });
             ctx.request_repaint();
         });
+    }
+
+    /// 双击搜索结果：文件夹在搜索的那一栏里进入，文件交给系统打开。
+    fn open_search_hit(&mut self, path: PathBuf) {
+        let pane = self.search_pane;
+        self.active = pane;
+        if path.is_dir() {
+            self.show_search = false;
+            self.search_cancel.store(true, Ordering::Relaxed);
+            self.search_running = false;
+            self.go(pane, path);
+        } else if let Err(err) = open_file(&path) {
+            self.set_status(err, true);
+        }
+    }
+
+    /// 定位搜索结果：搜索的那一栏跳到它所在的文件夹，选中并滚到它。
+    fn locate_search_hit(&mut self, path: PathBuf) {
+        let Some((parent, child)) = crate::search::reveal(&path) else {
+            self.set_status("无法定位这个结果", true);
+            return;
+        };
+        let pane = self.search_pane;
+        self.active = pane;
+        self.show_search = false;
+        self.search_cancel.store(true, Ordering::Relaxed);
+        self.search_running = false;
+        self.go_reselect(pane, parent, Some(child));
     }
 
     fn reveal(&mut self, path: PathBuf) {

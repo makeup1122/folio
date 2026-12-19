@@ -19,6 +19,7 @@ pub fn take_thumb(job: u64, current: u64, bytes: Vec<u8>) -> Option<Vec<u8>> {
     apply_if_current(job, current, bytes)
 }
 
+#[cfg(test)]
 pub fn take_search(job: u64, current: u64, hits: Vec<std::path::PathBuf>) -> Option<Vec<std::path::PathBuf>> {
     apply_if_current(job, current, hits)
 }

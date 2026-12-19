@@ -1838,6 +1838,10 @@ fn path_bar(app: &mut FolioApp, ui: &mut Ui, pane: usize, events: &mut Vec<Ev>) 
                 if icon_button(ui, &palette, Icon::OtherPane, "另一栏：在另一栏打开  Ctrl+Enter", false).clicked() {
                     events.push(Ev::OpenOther(pane));
                 }
+                let searching_here = app.show_search && app.search_pane == pane;
+                if icon_button(ui, &palette, Icon::Search, "搜索当前目录  Ctrl+F", searching_here).clicked() {
+                    events.push(if searching_here { Ev::CloseSearch } else { Ev::OpenSearchIn(pane) });
+                }
                 let (star, star_tip) = if starred {
                     (Icon::StarFilled, "取消收藏")
                 } else {
@@ -3720,6 +3724,340 @@ fn transfer_job_body(
 }
 
 
+/// 搜索窗口：在某一栏的当前目录里按名字找，结果用列表显示
+/// （名称、修改时间、类型、大小、文件位置），可以排序、打开和定位。
+fn search_window(app: &FolioApp, ctx: &Context, events: &mut Vec<Ev>, palette: &Palette) {
+    let palette = *palette;
+    let metrics = app.metrics();
+    let hits = app.search_hits.clone();
+    let error = app.search_error.clone();
+    let mut query = app.search_query.clone();
+    let mut submitted = false;
+    let side = if app.search_pane == 0 { "左栏" } else { "右栏" };
+    egui::Window::new("搜索")
+        .collapsible(false)
+        .resizable(true)
+        .default_width(860.0)
+        .min_width(520.0)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            // 搜索范围：打开搜索时那一栏的当前目录。
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("搜索范围").color(palette.dim));
+                let root = app.search_root.display().to_string();
+                let room = (ui.available_width() - 70.0).max(80.0);
+                let shown = fit_text(ui, &root, &egui::TextStyle::Body.resolve(ui.style()), room, true);
+                ui.label(RichText::new(shown).color(palette.text)).on_hover_text(&root);
+                ui.label(RichText::new(format!("（{side}）")).color(palette.dim));
+            });
+            ui.horizontal(|ui| {
+                let button_w = 64.0;
+                let output = TextEdit::singleline(&mut query)
+                    .id_salt("folio-search")
+                    .hint_text("名字的一部分，或 *.pdf 这样的通配符")
+                    .desired_width((ui.available_width() - button_w - 12.0).max(120.0))
+                    .show(ui);
+                if app.search_focus {
+                    output.response.request_focus();
+                }
+                let enter = ui.input(|input| input.key_pressed(Key::Enter));
+                let enter_here = enter && (output.response.has_focus() || output.response.lost_focus());
+                if app.search_running {
+                    if ui.add(Button::new("停止").min_size(Vec2::new(button_w, 0.0))).clicked() {
+                        events.push(Ev::StopSearch);
+                    }
+                } else if ui.add(Button::new("搜索").min_size(Vec2::new(button_w, 0.0))).clicked() {
+                    submitted = true;
+                }
+                if enter_here {
+                    // 输入框里回车：词改了就重新搜；没改而且已经有结果，就打开选中的那条。
+                    let unchanged = query.trim() == app.search_query.trim();
+                    if unchanged && !app.search_running && !hits.is_empty() {
+                        if let Some(path) = app
+                            .search_selected
+                            .clone()
+                            .or_else(|| hits.first().map(|hit| hit.path.clone()))
+                        {
+                            events.push(Ev::OpenSearchHit(path));
+                        }
+                    } else {
+                        submitted = true;
+                    }
+                }
+            });
+            ui.label(
+                RichText::new(if cfg!(windows) {
+                    "在搜索范围及其子目录里按名字查找，不分大小写。* 和 ? 是通配符，不进入隐藏目录和符号链接。"
+                } else {
+                    "在搜索范围及其子目录里按名字查找，大小写敏感。* 和 ? 是通配符，不进入隐藏目录和符号链接。"
+                })
+                .small()
+                .color(palette.dim),
+            );
+            // 按颜色标签查找（原先在空白处右键菜单里）。
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("按颜色标签找：").color(palette.dim));
+                for color in crate::tags::COLORS {
+                    if ui
+                        .add(Button::new(RichText::new(format!("● {color}")).color(tag_chip(color))).small())
+                        .clicked()
+                    {
+                        events.push(Ev::ShowTagged(color.to_string()));
+                    }
+                }
+            });
+            if let Some(err) = &error {
+                ui.label(RichText::new(err).color(palette.danger));
+            }
+            ui.horizontal(|ui| {
+                if app.search_running {
+                    ui.spinner();
+                    ui.label(format!("正在搜索… 已找到 {} 项", hits.len()));
+                } else if app.search_tagged {
+                    ui.label(format!("{}：{} 项", app.search_query, hits.len()));
+                } else if app.search_stopped {
+                    ui.label(format!("已停止，找到 {} 项", hits.len()));
+                } else if !app.search_query.trim().is_empty() && error.is_none() {
+                    let more = if app.search_truncated { "（已到上限，结果可能不全）" } else { "" };
+                    ui.label(format!("找到 {} 项{more}", hits.len()));
+                }
+            });
+            search_results(app, ui, &palette, metrics, &hits, events);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("单击选中 · 双击打开文件 / 进入文件夹 · 点「位置」或行尾的 ◎ 定位到所在文件夹 · 右键有更多操作")
+                        .small()
+                        .color(palette.dim),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(Button::new("关闭")).clicked() {
+                        events.push(Ev::CloseSearch);
+                    }
+                });
+            });
+        });
+    if app.search_focus {
+        // 焦点只在打开时抢一次，之后用户可以自己点别处。
+        events.push(Ev::SearchFocusTaken);
+    }
+    if query != app.search_query {
+        events.push(Ev::SetSearchQuery(query.clone()));
+        // 边输入边搜：停顿一下再开始，旧的搜索会被取消。
+        submitted = !query.trim().is_empty() || !app.search_hits.is_empty();
+    }
+    if submitted {
+        events.push(Ev::StartSearch(query));
+    }
+}
+
+/// 结果列表的列宽：名称和位置分剩下的宽度，位置窄了从开头截断。
+fn search_columns(width: f32, row_h: f32) -> (f32, f32, f32, f32, f32, f32) {
+    let locate = row_h.max(22.0);
+    let mtime = 136.0;
+    let kind = 92.0;
+    let size = 80.0;
+    let rest = (width - locate - mtime - kind - size).max(160.0);
+    let name = (rest * 0.45).max(120.0);
+    let location = (rest - name).max(40.0);
+    (name, mtime, kind, size, location, locate)
+}
+
+fn search_results(
+    app: &FolioApp,
+    ui: &mut Ui,
+    palette: &Palette,
+    metrics: Metrics,
+    hits: &[crate::search::Hit],
+    events: &mut Vec<Ev>,
+) {
+    use crate::search::SortCol;
+    let row_h = metrics.row.max(22.0);
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let width = ui.available_width() - 12.0;
+    let (name_w, mtime_w, kind_w, size_w, loc_w, locate_w) = search_columns(width, row_h);
+    let (sort_col, sort_asc) = app.search_sort;
+    // 表头：点一下按这一列排序，再点一下反过来。
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for (col, w, align) in [
+            (SortCol::Name, name_w, Align::LEFT),
+            (SortCol::Modified, mtime_w, Align::Center),
+            (SortCol::Kind, kind_w, Align::LEFT),
+            (SortCol::Size, size_w, Align::RIGHT),
+            (SortCol::Location, loc_w, Align::LEFT),
+        ] {
+            let (rect, response) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
+            if response.hovered() {
+                ui.painter().rect_filled(rect, CornerRadius::same(4), palette.hover);
+            }
+            let arrow = if sort_col == col { if sort_asc { " ↑" } else { " ↓" } } else { "" };
+            let text = format!("{}{arrow}", col.label());
+            let color = if sort_col == col { palette.text } else { palette.dim };
+            let (pos, anchor) = match align {
+                Align::RIGHT => (egui::pos2(rect.right() - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER),
+                Align::Center => (rect.center(), egui::Align2::CENTER_CENTER),
+                _ => (egui::pos2(rect.left() + 8.0, rect.center().y), egui::Align2::LEFT_CENTER),
+            };
+            ui.painter().text(pos, anchor, text, font.clone(), color);
+            if response.clicked() {
+                events.push(Ev::SearchSort(col));
+            }
+            response.on_hover_text(format!("按{}排序", col.label()));
+        }
+        ui.allocate_exact_size(Vec2::new(locate_w, row_h), Sense::hover());
+    });
+    let line = ui.available_rect_before_wrap();
+    ui.painter().hline(line.x_range(), line.top(), Stroke::new(1.0, palette.border));
+
+    let list_h = (ui.available_height() - row_h - 16.0).clamp(160.0, 520.0);
+    let (area, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), list_h), Sense::hover());
+    let mut list = ui.new_child(egui::UiBuilder::new().max_rect(area));
+    if hits.is_empty() {
+        if !app.search_running && !app.search_query.trim().is_empty() && app.search_error.is_none() {
+            list.label(RichText::new("没有找到匹配的文件").color(palette.dim));
+        }
+        return;
+    }
+    let selected = app.search_selected.clone();
+    ScrollArea::vertical()
+        .id_salt("folio-search-results")
+        .auto_shrink([false, false])
+        .show_rows(&mut list, row_h, hits.len(), |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for i in range {
+                let hit = &hits[i];
+                let is_selected = selected.as_ref() == Some(&hit.path);
+                let (rect, response) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click());
+                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                let fill = if is_selected {
+                    Some(palette.selection)
+                } else if response.hovered() {
+                    Some(palette.hover)
+                } else if i % 2 == 1 {
+                    Some(palette.panel.gamma_multiply(0.6))
+                } else {
+                    None
+                };
+                if let Some(fill) = fill {
+                    ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
+                }
+                let text_color = if is_selected { theme::selected_text(palette) } else { palette.text };
+                let dim = if is_selected { text_color } else { palette.dim };
+                let mut x = rect.left();
+                // 名称：图标 + 名字
+                let icon_side = (row_h - 8.0).max(12.0);
+                let icon_rect = Rect::from_min_size(
+                    egui::pos2(x + 6.0, rect.center().y - icon_side / 2.0),
+                    Vec2::splat(icon_side),
+                );
+                let entry = Entry {
+                    name: hit.name.clone(),
+                    path: hit.path.clone(),
+                    is_dir: hit.is_dir,
+                    is_symlink: hit.is_symlink,
+                    size: hit.size,
+                    size_kind: model::SizeKind::Known,
+                    modified: hit.modified,
+                    created: None,
+                    accessed: None,
+                    mode: None,
+                    uid: None,
+                    items: None,
+                };
+                paint_file_icon(ui.painter(), icon_rect, &entry, palette);
+                let name_left = icon_rect.right() + 6.0;
+                let name_room = (x + name_w - name_left - 6.0).max(10.0);
+                let shown = fit_text(ui, &hit.name, &font, name_room, false);
+                let name_color = if hit.is_dir && !is_selected { palette.accent } else { text_color };
+                ui.painter().text(
+                    egui::pos2(name_left, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    shown,
+                    font.clone(),
+                    name_color,
+                );
+                x += name_w;
+                // 修改时间
+                let mtime = hit.modified.map(model::format_mtime).unwrap_or_else(|| "—".to_string());
+                ui.painter().text(
+                    egui::pos2(x + mtime_w / 2.0, rect.center().y),
+                    egui::Align2::CENTER_CENTER,
+                    mtime,
+                    font.clone(),
+                    dim,
+                );
+                x += mtime_w;
+                // 类型
+                let kind = hit.kind_text();
+                let kind = fit_text(ui, &kind, &font, kind_w - 12.0, false);
+                ui.painter().text(egui::pos2(x + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, kind, font.clone(), dim);
+                x += kind_w;
+                // 大小
+                let size = hit.size_text();
+                ui.painter().text(egui::pos2(x + size_w - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER, size, font.clone(), dim);
+                x += size_w;
+                // 文件位置：点它可以定位
+                let loc_rect = Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(loc_w, row_h));
+                let location = hit.location();
+                let loc_shown = fit_text(ui, &location, &font, loc_w - 12.0, true);
+                let loc_response = ui.interact(loc_rect, response.id.with("loc"), Sense::click());
+                let loc_color = if loc_response.hovered() { palette.accent } else { dim };
+                ui.painter().text(egui::pos2(x + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, &loc_shown, font.clone(), loc_color);
+                if loc_response.hovered() {
+                    let galley_w = ui.painter().layout_no_wrap(loc_shown.clone(), font.clone(), loc_color).size().x;
+                    let y = rect.center().y + font.size * 0.55;
+                    ui.painter().hline(x + 8.0..=x + 8.0 + galley_w, y, Stroke::new(1.0, palette.accent));
+                }
+                loc_response.clone().on_hover_text(format!("{location}\n点击定位到这里"));
+                if loc_response.clicked() {
+                    events.push(Ev::LocateSearchHit(hit.path.clone()));
+                }
+                x += loc_w;
+                // 行尾的定位按钮
+                let btn = Rect::from_center_size(egui::pos2(x + locate_w / 2.0, rect.center().y), Vec2::splat(row_h - 4.0));
+                let btn_response = ui.interact(btn, response.id.with("locate"), Sense::click());
+                if btn_response.hovered() {
+                    ui.painter().rect_filled(btn, CornerRadius::same(5), palette.hover);
+                }
+                let c = btn.center();
+                let r = (row_h - 4.0) * 0.26;
+                let stroke = Stroke::new(1.4, if btn_response.hovered() { palette.text } else { palette.dim });
+                ui.painter().circle_stroke(c, r, stroke);
+                ui.painter().circle_filled(c, r * 0.35, stroke.color);
+                for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                    ui.painter().line_segment(
+                        [egui::pos2(c.x + dx * r * 0.7, c.y + dy * r * 0.7), egui::pos2(c.x + dx * r * 1.6, c.y + dy * r * 1.6)],
+                        stroke,
+                    );
+                }
+                btn_response.clone().on_hover_text("定位：跳到它所在的文件夹并选中它");
+                if btn_response.clicked() {
+                    events.push(Ev::LocateSearchHit(hit.path.clone()));
+                }
+
+                if response.clicked() && !loc_response.clicked() && !btn_response.clicked() {
+                    events.push(Ev::SearchSelect(hit.path.clone()));
+                }
+                if response.double_clicked() && !loc_response.double_clicked() && !btn_response.clicked() {
+                    events.push(Ev::OpenSearchHit(hit.path.clone()));
+                }
+                response.context_menu(|ui| {
+                    events.push(Ev::SearchSelect(hit.path.clone()));
+                    if menu_item(ui, Icon::Open, if hit.is_dir { "进入文件夹" } else { "打开" }) {
+                        events.push(Ev::OpenSearchHit(hit.path.clone()));
+                    }
+                    if menu_item(ui, Icon::Folder, "定位所在位置") {
+                        events.push(Ev::LocateSearchHit(hit.path.clone()));
+                    }
+                    ui.separator();
+                    if menu_item(ui, Icon::Copy, "复制完整路径") {
+                        ui.ctx().copy_text(hit.path.display().to_string());
+                    }
+                });
+            }
+        });
+}
+
 fn overlays(app: &FolioApp, ctx: &Context, events: &mut Vec<Ev>) {
     let palette = app.palette();
     if app.busy {
@@ -3733,62 +4071,7 @@ fn overlays(app: &FolioApp, ctx: &Context, events: &mut Vec<Ev>) {
         }
     }
     if app.show_search {
-        let hits = app.search_hits.clone();
-        let error = app.search_error.clone();
-        let mut query = app.search_query.clone();
-        let mut submitted = false;
-        egui::Window::new("搜索")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.set_min_width(420.0);
-                ui.label("在当前目录里按名字查找。* 和 ? 是通配符，大小写敏感，不进入隐藏目录和符号链接。");
-                let output = TextEdit::singleline(&mut query)
-                    .id_salt("folio-search")
-                    .desired_width(ui.available_width())
-                    .show(ui);
-                let enter = ui.input(|input| input.key_pressed(Key::Enter));
-                if ui.add(Button::new("搜索")).clicked()
-                    || (enter && (output.response.has_focus() || output.response.lost_focus()))
-                {
-                    submitted = true;
-                }
-                // 按颜色标签查找（原先在空白处右键菜单里）。
-                ui.horizontal(|ui| {
-                    ui.label("按颜色标签找：");
-                    for color in crate::tags::COLORS {
-                        if ui
-                            .add(Button::new(RichText::new(format!("● {color}")).color(tag_chip(color))).small())
-                            .clicked()
-                        {
-                            events.push(Ev::ShowTagged(color.to_string()));
-                        }
-                    }
-                });
-                if let Some(err) = &error {
-                    ui.label(RichText::new(err).color(palette.danger));
-                }
-                ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                    for hit in &hits {
-                        if ui
-                            .add(Button::new(hit.display().to_string()).frame(false))
-                            .clicked()
-                        {
-                            events.push(Ev::Reveal(hit.clone()));
-                        }
-                    }
-                });
-                if ui.add(Button::new("关闭")).clicked() {
-                    events.push(Ev::CloseSearch);
-                }
-            });
-        if query != app.search_query {
-            events.push(Ev::SetSearchQuery(query.clone()));
-        }
-        if submitted {
-            events.push(Ev::StartSearch(query));
-        }
+        search_window(app, ctx, events, &palette);
     }
     if app.show_notices {
         let mut open = true;
